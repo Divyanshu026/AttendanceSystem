@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+known_faces/
+known_faces_pi/
+attendance.db
+attendance.db-*
+attendance.xlsx
+pip_output.txt
