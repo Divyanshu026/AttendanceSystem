@@ -44,7 +44,8 @@ MIN_DETECTION_CONF   = 0.6
 RECOGNITION_THRESHOLD = 10.0   # L2 distance; smaller = stricter match
 FACE_PADDING         = 20      # pixels to expand detected bounding box
 EXCEL_RETRY_INTERVAL = 5.0
-ATTENDANCE_HEADERS   = ("Name", "Date", "Time")
+FACES_RELOAD_INTERVAL = 2.0
+ATTENDANCE_HEADERS   = ("Name", "Enrollment No.", "Date", "Time")
 EXCEL_UP             = -4162  # xlUp
 
 logging.basicConfig(
@@ -59,21 +60,32 @@ log = logging.getLogger(__name__)
 # Attendance storage
 # ──────────────────────────────────────────────────────────
 def setup_database(db_path: str) -> None:
-    """Creates the Attendance table if it doesn't already exist."""
+    """Creates or migrates the Attendance table if needed."""
     with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS Attendance (
-                Name TEXT NOT NULL,
-                Date TEXT NOT NULL,
-                Time TEXT NOT NULL,
-                UNIQUE(Name, Date)
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(Attendance)").fetchall()]
+        if not cols:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS Attendance (
+                    Name TEXT NOT NULL,
+                    EnrollmentNumber TEXT NOT NULL DEFAULT '',
+                    Date TEXT NOT NULL,
+                    Time TEXT NOT NULL,
+                    UNIQUE(Name, EnrollmentNumber, Date)
+                )
+            """)
+        elif "EnrollmentNumber" not in cols:
+            conn.execute(
+                "ALTER TABLE Attendance ADD COLUMN EnrollmentNumber TEXT NOT NULL DEFAULT ''"
             )
-        """)
 
 
 def missing_excel_rows(rows, records):
-    names = {row[0] for row in rows if row[0] is not None and row != ATTENDANCE_HEADERS}
-    return [record for record in records if record[0] not in names]
+    seen = {
+        (row[0], row[1] or "")
+        for row in rows
+        if row[0] is not None and row[:4] != ATTENDANCE_HEADERS
+    }
+    return [record for record in records if (record[0], record[1]) not in seen]
 
 
 def find_open_workbook(application, path: Path):
@@ -128,14 +140,14 @@ def sync_open_workbook(workbook, by_date, today: str, select_today: bool) -> Non
             sheets[date] = sheet
 
         last_row = sheet.Cells(sheet.Rows.Count, 1).End(EXCEL_UP).Row
-        rows = sheet.Range(f"A1:C{last_row}").Value2
+        rows = sheet.Range(f"A1:D{last_row}").Value2
         additions = missing_excel_rows(rows, records)
-        if rows == ((None, None, None),):
+        if rows == ((None, None, None, None),):
             last_row = 0
             additions.insert(0, ATTENDANCE_HEADERS)
 
         if additions:
-            target = sheet.Range(f"A{last_row + 1}:C{last_row + len(additions)}")
+            target = sheet.Range(f"A{last_row + 1}:D{last_row + len(additions)}")
             target.NumberFormat = "@"
             target.Value2 = tuple(additions)
 
@@ -152,11 +164,11 @@ def sync_excel(
     with closing(sqlite3.connect(db_path)) as conn, conn:
         # Serialize workbook changes between app instances using this database.
         conn.execute("BEGIN IMMEDIATE")
-        by_date: dict[str, list[tuple[str, str, str]]] = {today: []}
-        for name, date, marked_at in conn.execute(
-            "SELECT Name, Date, Time FROM Attendance ORDER BY Date, Time, Name"
+        by_date: dict[str, list[tuple[str, str, str, str]]] = {today: []}
+        for name, enrollment_number, date, marked_at in conn.execute(
+            "SELECT Name, EnrollmentNumber, Date, Time FROM Attendance ORDER BY Date, Time, Name"
         ):
-            by_date.setdefault(date, []).append((name, date, marked_at))
+            by_date.setdefault(date, []).append((name, enrollment_number or "", date, marked_at))
 
         if open_workbook is not None and not open_workbook.ReadOnly:
             sync_open_workbook(open_workbook, by_date, today, select_today)
@@ -171,7 +183,7 @@ def sync_excel(
             changed = False
             for date, records in by_date.items():
                 sheet = workbook[date] if date in workbook.sheetnames else workbook.create_sheet(date)
-                rows = list(sheet.iter_rows(max_col=3, values_only=True))
+                rows = list(sheet.iter_rows(max_col=4, values_only=True))
                 if not any(any(value is not None for value in row) for row in rows):
                     for column, header in enumerate(ATTENDANCE_HEADERS, start=1):
                         sheet.cell(row=1, column=column, value=header)
@@ -216,7 +228,7 @@ class AttendanceLog:
         self.db_path = db_path
         self.excel_path = Path(excel_path).resolve()
         self.date = ""
-        self.recorded_today: set[str] = set()
+        self.recorded_today: set[tuple[str, str]] = set()
         self.excel_pending = False
         self.retry_at = 0.0
         self.show_workbook = show_workbook
@@ -226,35 +238,37 @@ class AttendanceLog:
         setup_database(db_path)
         self.update(set(), datetime.now())
 
-    def update(self, names: set[str], now: datetime) -> None:
+    def update(self, people: set[tuple[str, str]], now: datetime) -> None:
         date = now.date().isoformat()
         if date != self.date:
             self.date = date
             self.recorded_today.clear()
             self.excel_pending = True
 
-        new_names = names - self.recorded_today
-        if new_names:
+        new_people = people - self.recorded_today
+        if new_people:
             marked_at = now.strftime("%H:%M:%S")
             inserted = []
             try:
                 with closing(sqlite3.connect(self.db_path)) as conn, conn:
-                    for name in sorted(new_names):
+                    for name, enrollment_number in sorted(new_people):
                         result = conn.execute(
-                            "INSERT INTO Attendance (Name, Date, Time) VALUES (?, ?, ?) "
-                            "ON CONFLICT(Name, Date) DO NOTHING",
-                            (name, date, marked_at),
+                            "INSERT INTO Attendance (Name, EnrollmentNumber, Date, Time) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT DO NOTHING",
+                            (name, enrollment_number, date, marked_at),
                         )
                         if result.rowcount:
-                            inserted.append(name)
+                            inserted.append((name, enrollment_number))
             except sqlite3.Error as exc:
                 log.error("Could not record attendance: %s", exc)
             else:
-                self.recorded_today.update(new_names)
-                for name in inserted:
-                    log.info("Attendance marked — %s at %s", name, marked_at)
-                for name in sorted(new_names.difference(inserted)):
-                    log.info("Attendance already marked today — %s", name)
+                self.recorded_today.update(new_people)
+                for name, enrollment_number in inserted:
+                    label = f"{name} ({enrollment_number})" if enrollment_number else name
+                    log.info("Attendance marked — %s at %s", label, marked_at)
+                for name, enrollment_number in sorted(new_people.difference(inserted)):
+                    label = f"{name} ({enrollment_number})" if enrollment_number else name
+                    log.info("Attendance already marked today — %s", label)
                 self.excel_pending |= bool(inserted)
 
         if self.excel_pending and time.monotonic() >= self.retry_at:
@@ -295,29 +309,50 @@ class AttendanceLog:
 # ──────────────────────────────────────────────────────────
 # Known-face loader
 # ──────────────────────────────────────────────────────────
-def load_known_faces(known_faces_dir: str) -> tuple[np.ndarray, list[str]]:
+def known_faces_snapshot(known_faces_dir: str) -> tuple[tuple[str, int, int], ...]:
+    """Return a lightweight snapshot of known_faces_dir to detect new enrollments."""
+    if not os.path.exists(known_faces_dir):
+        return ()
+    valid_exts = {".jpg", ".jpeg", ".png"}
+    items = []
+    for entry in os.scandir(known_faces_dir):
+        if entry.is_file() and os.path.splitext(entry.name)[1].lower() in valid_exts:
+            stat = entry.stat()
+            items.append((entry.name, stat.st_mtime_ns, stat.st_size))
+    return tuple(sorted(items))
+
+
+def parse_known_face_filename(stem: str) -> tuple[str, str]:
+    """Parse '<enrollment_number>__<name>' or legacy '<name>' into (display_name, enrollment_number)."""
+    if "__" in stem:
+        enrollment_number, raw_name = stem.split("__", 1)
+        return raw_name.replace("_", " "), enrollment_number
+    return stem.replace("_", " "), ""
+
+
+def load_known_faces(known_faces_dir: str) -> tuple[np.ndarray, list[tuple[str, str]]]:
     """
     Extracts FaceNet embeddings for every image in known_faces_dir.
 
     Returns:
-        embeddings: float32 array of shape (N, 128)
-        names:      list of N name strings (filename without extension)
+        embeddings:   float32 array of shape (N, 128)
+        known_people: list of N (display_name, enrollment_number) tuples
     """
     if not os.path.exists(known_faces_dir):
         os.makedirs(known_faces_dir)
-        log.warning("Created '%s'. Add face images and restart.", known_faces_dir)
+        log.warning("Created '%s'. Add face images or enroll via mobile.", known_faces_dir)
         return np.empty((0, 128), dtype=np.float32), []
 
-    embeddings, names = [], []
+    embeddings, known_people = [], []
     valid_exts = {".jpg", ".jpeg", ".png"}
 
-    for filename in os.listdir(known_faces_dir):
+    for filename in sorted(os.listdir(known_faces_dir)):
         ext = os.path.splitext(filename)[1].lower()
         if ext not in valid_exts:
             continue
 
         filepath = os.path.join(known_faces_dir, filename)
-        name = os.path.splitext(filename)[0]
+        display_name, enrollment_number = parse_known_face_filename(os.path.splitext(filename)[0])
 
         try:
             result = DeepFace.represent(
@@ -326,26 +361,30 @@ def load_known_faces(known_faces_dir: str) -> tuple[np.ndarray, list[str]]:
                 enforce_detection=False,
             )
             embeddings.append(np.array(result[0]["embedding"], dtype=np.float32))
-            names.append(name)
-            log.info("Loaded face: %s", name)
+            known_people.append((display_name, enrollment_number))
+            label = f"{display_name} ({enrollment_number})" if enrollment_number else display_name
+            log.info("Loaded face: %s", label)
         except Exception as exc:
             log.warning("Skipping '%s' — %s", filename, exc)
 
     if not embeddings:
         return np.empty((0, 128), dtype=np.float32), []
 
-    return np.stack(embeddings), names  # shape: (N, 128)
+    return np.stack(embeddings), known_people  # shape: (N, 128)
 
 
 # ──────────────────────────────────────────────────────────
 # Face recognition
 # ──────────────────────────────────────────────────────────
+UNKNOWN_PERSON = ("Unknown", "")
+
+
 def recognize_faces(
-    crops: list[np.ndarray], known_embeddings: np.ndarray, known_names: list[str]
-) -> list[str]:
+    crops: list[np.ndarray], known_embeddings: np.ndarray, known_people: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
     """Match the crops from one frame in one FaceNet inference call."""
-    if not crops or not known_names:
-        return ["Unknown"] * len(crops)
+    if not crops or not known_people:
+        return [UNKNOWN_PERSON] * len(crops)
 
     try:
         results = DeepFace.represent(
@@ -356,13 +395,13 @@ def recognize_faces(
         )
     except Exception as exc:
         log.debug("Face recognition failed: %s", exc)
-        return ["Unknown"] * len(crops)
+        return [UNKNOWN_PERSON] * len(crops)
 
     # Older DeepFace releases flatten a one-image batch. Newer ones keep it nested.
     if len(crops) == 1 and results and isinstance(results[0], dict):
         results = [results]
 
-    identities = ["Unknown"] * len(crops)
+    identities = [UNKNOWN_PERSON] * len(crops)
     if len(results) != len(crops):
         log.warning("DeepFace returned %d results for %d crops", len(results), len(crops))
         return identities
@@ -374,7 +413,7 @@ def recognize_faces(
         distances = np.linalg.norm(known_embeddings - embedding, axis=1)
         best = int(np.argmin(distances))
         if distances[best] < RECOGNITION_THRESHOLD:
-            identities[index] = known_names[best]
+            identities[index] = known_people[best]
     return identities
 
 
@@ -409,8 +448,8 @@ def camera_reader(camera: str):
 
 
 @contextmanager
-def browser_preview():
-    """Serve the latest annotated camera frame to an SSH-forwarded browser."""
+def browser_preview(port: int = 8001):
+    """Serve the latest annotated camera frame to the web UI or SSH-forwarded browser."""
     page = b"""<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Attendance Camera</title>
@@ -439,6 +478,14 @@ border:1px solid #42566b;border-radius:12px}
                 self.send_header("Content-Length", str(len(page)))
                 self.end_headers()
                 self.wfile.write(page)
+                return
+            if self.path == "/health":
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if self.path != "/stream":
                 self.send_error(404)
@@ -488,10 +535,11 @@ border:1px solid #42566b;border-radius:12px}
                 published = 0
                 measured_at = now
 
-    with ThreadingHTTPServer(("127.0.0.1", 8000), PreviewHandler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", port), PreviewHandler) as server:
+        server.daemon_threads = True
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        log.info("Browser preview ready on http://127.0.0.1:8000")
+        log.info("Browser preview ready on http://127.0.0.1:%d", port)
         try:
             yield publish
         finally:
@@ -502,7 +550,7 @@ border:1px solid #42566b;border-radius:12px}
             worker.join()
 
 
-def analyze_frame(frame, face_detector, use_mediapipe_solutions, known_embeddings, known_names):
+def analyze_frame(frame, face_detector, use_mediapipe_solutions, known_embeddings, known_people):
     """Detect and identify faces from the same unannotated camera frame."""
     ih, iw = frame.shape[:2]
     boxes: list[tuple[int, int, int, int]] = []
@@ -534,16 +582,22 @@ def analyze_frame(frame, face_detector, use_mediapipe_solutions, known_embedding
 
     boxes = [(x, y, w, h) for x, y, w, h in boxes if w > 0 and h > 0]
     crops = [frame[y : y + h, x : x + w] for x, y, w, h in boxes]
-    identities = recognize_faces(crops, known_embeddings, known_names)
+    identities = recognize_faces(crops, known_embeddings, known_people)
     return boxes, identities
 
 
-def run(camera: str = "opencv", headless: bool = False, web_preview: bool = False) -> None:
+def run(
+    camera: str = "opencv",
+    headless: bool = False,
+    web_preview: bool = True,
+    preview_port: int = 8001,
+) -> None:
     attendance = AttendanceLog(DB_PATH, EXCEL_PATH, show_workbook=not headless)
 
     log.info("Extracting embeddings from known faces…")
-    known_embeddings, known_names = load_known_faces(KNOWN_FACES_DIR)
-    log.info("Loaded %d known face(s).", len(known_names))
+    faces_snapshot = known_faces_snapshot(KNOWN_FACES_DIR)
+    known_embeddings, known_people = load_known_faces(KNOWN_FACES_DIR)
+    log.info("Loaded %d known face(s).", len(known_people))
 
     use_mediapipe_solutions = hasattr(mp, "solutions") and hasattr(mp.solutions, "face_detection")
     if use_mediapipe_solutions:
@@ -561,16 +615,19 @@ def run(camera: str = "opencv", headless: bool = False, web_preview: bool = Fals
         log.warning("MediaPipe solutions API not available; using OpenCV Haar Cascade fallback.")
 
     pending = None
+    reload_pending = None
     boxes, identities = [], []
     next_sample = overlay_deadline = 0.0
+    next_faces_check = time.monotonic() + FACES_RELOAD_INTERVAL
     try:
         with ExitStack() as resources:
             analysis = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+            reloader = resources.enter_context(ThreadPoolExecutor(max_workers=1))
             read_frame = resources.enter_context(camera_reader(camera))
             if read_frame is None:
                 log.error("Could not open webcam.")
                 return
-            publish = resources.enter_context(browser_preview()) if web_preview else None
+            publish = resources.enter_context(browser_preview(preview_port)) if web_preview else None
             exit_key = "Ctrl+C" if headless else "q in the preview window or Ctrl+C"
             log.info("Camera started. Press %s to quit.", exit_key)
             while True:
@@ -580,10 +637,27 @@ def run(camera: str = "opencv", headless: bool = False, web_preview: bool = Fals
                     continue
 
                 now = time.monotonic()
+                if reload_pending is not None and reload_pending.done():
+                    try:
+                        known_embeddings, known_people = reload_pending.result()
+                        log.info("Reloaded known faces: %d total.", len(known_people))
+                    except Exception as exc:
+                        log.warning("Failed to reload known faces: %s", exc)
+                    reload_pending = None
+
+                if reload_pending is None and now >= next_faces_check:
+                    next_faces_check = now + FACES_RELOAD_INTERVAL
+                    current_snapshot = known_faces_snapshot(KNOWN_FACES_DIR)
+                    if current_snapshot != faces_snapshot:
+                        faces_snapshot = current_snapshot
+                        log.info("Detected change in '%s' — reloading faces…", KNOWN_FACES_DIR)
+                        reload_pending = reloader.submit(load_known_faces, KNOWN_FACES_DIR)
+
                 if pending is not None and pending.done():
                     boxes, identities = pending.result()
                     pending = None
-                    attendance.update(set(identities) - {"Unknown"}, captured_at)
+                    recognized = {p for p in identities if p != UNKNOWN_PERSON}
+                    attendance.update(recognized, captured_at)
                     overlay_deadline = sampled_at + 1.5
 
                 if pending is None and now >= next_sample:
@@ -592,7 +666,7 @@ def run(camera: str = "opencv", headless: bool = False, web_preview: bool = Fals
                     # Keep only one inference in flight. Never queue old camera frames.
                     pending = analysis.submit(
                         analyze_frame, frame.copy(), face_detector, use_mediapipe_solutions,
-                        known_embeddings, known_names,
+                        known_embeddings, known_people,
                     )
                     next_sample = now + 0.15
 
@@ -603,12 +677,14 @@ def run(camera: str = "opencv", headless: bool = False, web_preview: bool = Fals
                 if headless and publish is None:
                     continue
 
-                for (x, y, w, h), identity in zip(boxes, identities):
-                    color = (0, 200, 0) if identity != "Unknown" else (0, 0, 220)
+                for (x, y, w, h), (name, enrollment_number) in zip(boxes, identities):
+                    is_known = (name, enrollment_number) != UNKNOWN_PERSON
+                    color = (0, 200, 0) if is_known else (0, 0, 220)
+                    label = f"{name} ({enrollment_number})" if enrollment_number else name
 
                     cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
                     cv2.putText(
-                        frame, identity, (x, y - 10),
+                        frame, label, (x, y - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.85, color, 2,
                     )
 
@@ -631,7 +707,7 @@ def run(camera: str = "opencv", headless: bool = False, web_preview: bool = Fals
         # The executor has finished the last sampled frame, even on Ctrl+C.
         if pending is not None and not pending.cancelled() and pending.exception() is None:
             _, identities = pending.result()
-            attendance.update(set(identities) - {"Unknown"}, captured_at)
+            attendance.update({p for p in identities if p != UNKNOWN_PERSON}, captured_at)
         attendance.flush_excel()
         log.info("System shut down cleanly.")
 
@@ -640,6 +716,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the attendance camera.")
     parser.add_argument("--camera", choices=("opencv", "picamera2"), default="opencv")
     parser.add_argument("--headless", action="store_true", help="Run without opening any windows.")
-    parser.add_argument("--web-preview", action="store_true", help="Serve the camera preview on localhost:8000.")
+    parser.add_argument("--web-preview", action="store_true", default=True, help="Serve the camera preview on localhost:8001 (default).")
+    parser.add_argument("--no-web-preview", action="store_false", dest="web_preview", help="Disable the built-in camera preview server.")
+    parser.add_argument("--preview-port", type=int, default=8001, help="Port for the camera preview stream (default: 8001).")
     args = parser.parse_args()
-    run(camera=args.camera, headless=args.headless, web_preview=args.web_preview)
+    run(camera=args.camera, headless=args.headless, web_preview=args.web_preview, preview_port=args.preview_port)
